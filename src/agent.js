@@ -1,12 +1,30 @@
 import { ChatOpenAI } from "@langchain/openai";
 import { createReactAgent } from "@langchain/langgraph/prebuilt";
 import { HumanMessage, AIMessageChunk } from "@langchain/core/messages";
-import { buildToolsFromRegistry } from "./skillTool.js";
+import { buildToolsFromRegistry, buildSkillListText } from "./skillTool.js";
 
-const SYSTEM_PROMPT = `你是一个专业的 AI 助手，拥有一组可动态加载的技能工具。
+/**
+ * 动态构建 system prompt（含 Level 1 技能列表）
+ *
+ * 每次技能变更后重建，确保 LLM 始终看到最新的技能目录。
+ * Level 1 信息（name + description）在此全量注入，无需工具调用。
+ */
+function buildSystemPrompt(registry) {
+  return `你是一个专业的 AI 助手，可以借助技能库完成复杂任务。
 
-当用户的请求匹配某个技能时，优先调用对应的技能工具获取详细指引，再基于指引给出完整回答。
-若没有匹配的技能，直接用你的知识回答。`;
+## 可用技能（Level 1）
+
+${buildSkillListText(registry)}
+
+## 工作流程
+
+1. **识别技能**：根据上方列表判断用户请求是否匹配某个技能。
+2. **加载指引**：匹配到技能后，调用 load_skill_content 获取详细操作指引（Level 2）。
+3. **加载参考**（按需）：若指引不够用或需要具体示例，再调用 load_skill_references（Level 3）。
+4. **给出回答**：基于获取的内容给出完整、专业的回答。
+
+若没有匹配的技能，直接用你的知识回答，无需调用任何工具。`;
+}
 
 /**
  * 创建基于 DeepSeek + LangGraph 的 ReAct Agent（支持流式输出）
@@ -25,13 +43,13 @@ export function createSkillAgent(registry) {
   });
 
   let tools = buildToolsFromRegistry(registry);
-  let graph = buildGraph(llm, tools);
+  let graph = buildGraph(llm, tools, registry);
 
-  /** 技能变更后重建 Agent Graph */
+  /** 技能变更后同时重建工具列表和 system prompt（Level 1 同步更新） */
   function rebuildTools() {
     tools = buildToolsFromRegistry(registry);
-    graph = buildGraph(llm, tools);
-    console.log(`[Agent] 工具已重建，当前技能数: ${tools.length}`);
+    graph = buildGraph(llm, tools, registry);
+    console.log(`[Agent] 已重建（技能数: ${registry.size}）`);
   }
 
   /**
@@ -46,7 +64,6 @@ export function createSkillAgent(registry) {
     );
 
     for await (const [chunk] of streamIter) {
-      // 只处理 AI 回复的文本 token，跳过工具调用消息
       if (
         chunk instanceof AIMessageChunk &&
         typeof chunk.content === "string" &&
@@ -61,10 +78,10 @@ export function createSkillAgent(registry) {
   return { stream, rebuildTools };
 }
 
-function buildGraph(llm, tools) {
+function buildGraph(llm, tools, registry) {
   return createReactAgent({
     llm,
     tools,
-    prompt: SYSTEM_PROMPT,
+    prompt: buildSystemPrompt(registry),
   });
 }
